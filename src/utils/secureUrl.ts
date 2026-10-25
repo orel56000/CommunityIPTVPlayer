@@ -61,6 +61,16 @@ export const toRelayUrl = (url: string): string => {
 };
 
 /**
+ * True when `url` already targets the relay's own `/api/*` surface.
+ *
+ * Such a URL must never be handed to `toRelayUrl` again: the result would ask
+ * the relay to proxy itself, which its loopback blocklist correctly refuses
+ * with a 403 — turning a diagnosable failure into a misleading one.
+ */
+export const isRelayUrl = (url: string): boolean =>
+  (url ?? "").trim().startsWith(`${RELAY_BASE}/api/`);
+
+/**
  * Normalize an optional asset URL (logos, covers) without changing its scheme -
  * drops empties, passes through data:/blob:. Browsers auto-upgrade mixed-content
  * images themselves, so we leave the provider's scheme untouched.

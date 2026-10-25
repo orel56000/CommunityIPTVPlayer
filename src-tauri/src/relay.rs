@@ -748,6 +748,296 @@ async fn warm_attach(
         .ok()
 }
 
+// ---- VOD remux -----------------------------------------------------------
+//
+// WKWebView renders through AVFoundation, which has NO Matroska demuxer. A .mkv
+// carrying ordinary H.264 + AAC therefore fails before the first frame, while
+// the identical streams in an .mp4 play perfectly — proven with two clips that
+// differed only in container. Since the codecs already match what the engine
+// wants, the fix is a REMUX (`-c copy`), never a transcode: no re-encoding, so
+// the CPU cost is close to nothing and quality is untouched.
+//
+// The output is fragmented MP4 on ffmpeg's stdout. It is deliberately NOT fed to
+// a plain `<video src>`: a piped fMP4 carries `mvhd duration=0` and no `mehd`,
+// so the engine reports a non-finite duration, which would silently disable the
+// scrubber, credits detection and continue-watching. The player feeds it to
+// MediaSource instead and sets the duration from the header below.
+
+/// How long to wait for ffmpeg to reveal duration and keyframe offset before
+/// answering without them. Generous: this covers the provider's connect time.
+const REMUX_FACTS_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Deserialize)]
+struct RemuxQuery {
+    url: String,
+    /// Seek target in seconds. `-ss` lands on the keyframe at or before it.
+    #[serde(default)]
+    t: Option<f64>,
+}
+
+/// `  Duration: 00:48:21.01, start: 0.000000, bitrate: 3095 kb/s` -> 2901.01
+fn parse_ffmpeg_duration(line: &str) -> Option<f64> {
+    let rest = line.trim().strip_prefix("Duration:")?;
+    let value = rest.split(',').next()?.trim();
+    let mut parts = value.split(':');
+    let hours: f64 = parts.next()?.trim().parse().ok()?;
+    let minutes: f64 = parts.next()?.trim().parse().ok()?;
+    let seconds: f64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
+/// `out_time_us=-5060313` -> -5.060313
+///
+/// With `-ss T -c copy` ffmpeg cannot cut at T; it starts at the keyframe K <= T
+/// and the fragmented output does not record that anywhere. The first progress
+/// line reports exactly K - T, which is the only way to know where the stream
+/// really begins — without it the scrubber and any subtitles would sit up to a
+/// whole GOP out of step.
+fn parse_progress_out_time(line: &str) -> Option<f64> {
+    let value = line.trim().strip_prefix("out_time_us=")?.trim();
+    if value == "N/A" {
+        return None;
+    }
+    Some(value.parse::<f64>().ok()? / 1_000_000.0)
+}
+
+fn build_remux_ffmpeg_args(source_url: &str, start_sec: f64) -> Vec<String> {
+    let referer = match url::Url::parse(source_url) {
+        Ok(u) => format!("{}://{}/", u.scheme(), u.host_str().unwrap_or_default()),
+        Err(_) => String::new(),
+    };
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        // `info` so the input dump (with its Duration line) reaches stderr.
+        "-loglevel".into(),
+        "info".into(),
+        "-user_agent".into(),
+        PLAYER_UA.into(),
+        "-headers".into(),
+        format!("Referer: {}\r\n", referer),
+        "-reconnect".into(),
+        "1".into(),
+        "-reconnect_on_network_error".into(),
+        "1".into(),
+        "-reconnect_delay_max".into(),
+        "5".into(),
+        // One HTTP connection reused across ranges instead of a new one per
+        // seek inside the file — the provider counts connections, not bytes.
+        "-multiple_requests".into(),
+        "1".into(),
+    ];
+    // NOTE: deliberately no `-fflags +genpts+igndts` here, unlike the live path.
+    // That exists to repair broken live-TS timestamps; on a well-formed
+    // Matroska it discards perfectly good container timing.
+    if start_sec > 0.0 {
+        args.push("-ss".into());
+        args.push(format!("{start_sec:.3}"));
+    }
+    // Slightly ahead of realtime: enough to build a buffer, not so fast that we
+    // pull a whole episode as quickly as the panel will serve it.
+    args.push("-readrate".into());
+    args.push("1.5".into());
+    args.push("-i".into());
+    args.push(source_url.into());
+    args.extend(
+        [
+            "-map",
+            "0:v:0",
+            // `?` = optional: a video-only file must still play.
+            "-map",
+            "0:a:0?",
+            // Video is always a stream copy — that is the expensive part and it
+            // is already what the engine wants.
+            "-c:v",
+            "copy",
+            // Audio is always re-encoded to AAC, deliberately. These containers
+            // routinely carry E-AC-3, AC-3 or DTS, none of which MediaSource
+            // can decode; copying them through produces a track the element
+            // chokes on (observed: an eac3 5.1 episode failed while an AAC one
+            // played). Deciding per-file would mean probing the provider first
+            // — an extra connection on an account that counts them — and an
+            // audio-only encode is a rounding error next to the video we skip.
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            // Downmix to stereo. A 5.1 source re-encoded as 6-channel AAC gave
+            // picture with NO sound in this WebView, and the decode failure then
+            // errored the element, closed the MediaSource and turned every
+            // later append into an InvalidStateError. Stereo always decodes,
+            // and the app outputs stereo anyway — it has no passthrough path.
+            "-ac",
+            "2",
+            "-movflags",
+            // delay_moov, NOT empty_moov. With empty_moov the header is written
+            // before the first packets are seen, so ffmpeg cannot express their
+            // starting offsets and drops them — "Track 1 starts with a nonzero
+            // dts -1024, while the moov already has been written". That -1024 is
+            // the AAC encoder's priming, and losing it slides the audio against
+            // the video. delay_moov holds the header back just long enough to
+            // record them, silencing both warnings, and the moov still lands in
+            // the first bytes so playback starts just as promptly.
+            "frag_keyframe+delay_moov+default_base_moof+negative_cts_offsets",
+            "-f",
+            "mp4",
+            "pipe:1",
+            "-progress",
+            "pipe:2",
+            "-stats_period",
+            "0.05",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    args
+}
+
+/// Stream a container the engine cannot open as fragmented MP4 it can.
+async fn remux(State(state): State<RelayState>, Query(q): Query<RemuxQuery>) -> Response {
+    let target = match parse_proxy_target(Some(q.url.as_str())) {
+        Ok(t) => t,
+        Err((status, message)) => return cors_text(status, message),
+    };
+    let start_sec = q.t.unwrap_or(0.0).max(0.0);
+    let host = host_of(target.as_str());
+    let file = target
+        .path_segments()
+        .and_then(|s| s.last())
+        .unwrap_or("?")
+        .to_string();
+
+    let args = build_remux_ffmpeg_args(target.as_str(), start_sec);
+    let mut cmd = Command::new(state.ffmpeg.as_ref());
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return cors_text(
+                StatusCode::BAD_GATEWAY,
+                format!("could not start ffmpeg ({}): {e}", state.ffmpeg.display()),
+            )
+        }
+    };
+
+    let burst = note_request(&state, &host).await;
+    log::info!("[remux] spawning ffmpeg host={host} file={file} t={start_sec:.3} ({burst} reqs/{}s)", REQUEST_RATE_WINDOW.as_secs());
+
+    // stderr carries both facts we need, plus a tail for diagnosing failures.
+    let (facts_tx, facts_rx) = tokio::sync::oneshot::channel::<(Option<f64>, Option<f64>)>();
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut lines = BufReader::new(stderr).lines();
+            let mut duration: Option<f64> = None;
+            let mut offset: Option<f64> = None;
+            let mut sent = Some(facts_tx);
+            while let Ok(Some(line)) = lines.next_line().await {
+                if duration.is_none() {
+                    duration = parse_ffmpeg_duration(&line);
+                }
+                if offset.is_none() {
+                    offset = parse_progress_out_time(&line);
+                    // The first progress line is the signal that output has
+                    // actually started — answer the client now.
+                    if offset.is_some() {
+                        if let Some(tx) = sent.take() {
+                            let _ = tx.send((duration, offset));
+                        }
+                    }
+                }
+                let mut t = tail.lock().await;
+                t.push_str(&line);
+                t.push('\n');
+                if t.len() > 4000 {
+                    let cut = t.len() - 4000;
+                    *t = t.split_off(cut);
+                }
+            }
+            // ffmpeg exited before producing output — unblock the handler.
+            if let Some(tx) = sent.take() {
+                let _ = tx.send((duration, offset));
+            }
+        });
+    }
+
+    // stdout -> bounded channel. The bound is the backpressure path: when the
+    // client stops reading, the channel fills, we stop draining, ffmpeg's pipe
+    // fills, and ffmpeg stops reading the provider.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let Some(mut stdout) = child.stdout.take() else {
+        return cors_text(StatusCode::BAD_GATEWAY, "ffmpeg produced no output pipe".into());
+    };
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        // `child` is moved in so ffmpeg lives exactly as long as the stream.
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+        let _ = child.kill().await;
+    });
+
+    let (duration, offset) = match tokio::time::timeout(REMUX_FACTS_TIMEOUT, facts_rx).await {
+        Ok(Ok(facts)) => facts,
+        _ => (None, None),
+    };
+    // K = where the stream really starts: the keyframe at or before the request.
+    //
+    // Clamped at zero. The AAC encoder's priming delay makes ffmpeg report a
+    // small negative out_time (-0.042s observed) even at t=0, and the player
+    // turns this into sourceBuffer.timestampOffset — where a negative value
+    // pushes frame timestamps below zero and MediaSource rejects the stream.
+    let actual_start = (start_sec + offset.unwrap_or(0.0)).max(0.0);
+    log::info!(
+        "[remux] streaming host={host} file={file} duration={} start={actual_start:.3} (asked {start_sec:.3})",
+        duration.map(|d| format!("{d:.3}")).unwrap_or_else(|| "?".into())
+    );
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "X-Remux-Duration, X-Remux-Start",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Remux-Start", format!("{actual_start:.6}"));
+    if let Some(d) = duration {
+        builder = builder.header("X-Remux-Duration", format!("{d:.6}"));
+    }
+    builder
+        .body(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+        .unwrap_or_else(|_| cors_text(StatusCode::INTERNAL_SERVER_ERROR, "remux response".into()))
+}
+
 /// Provider host for a source url, used only for logging (never the full URL —
 /// credentials live in the query string).
 fn host_of(url_str: &str) -> String {
@@ -911,7 +1201,9 @@ pub fn router(
                 .route_layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
         )
         .route("/api/stream", get(stream))
+        .route("/api/remux", get(remux))
         .route("/api/restream/index.m3u8", get(restream_manifest))
+        .route("/api/restream/stop", post(restream_stop))
         .route("/api/restream/:session/:file", get(restream_segment))
         // Durable playlist backup (a file on disk, independent of WebView storage).
         // Allow a large body — playlists with thousands of items can be many MB.
@@ -1752,6 +2044,91 @@ struct UrlQuery {
     url: Option<String>,
 }
 
+/// Longest provider block-page body we will read before giving up on it. These
+/// pages are a few hundred bytes; anything larger is not an explanation.
+const BLOCK_PAGE_READ_MAX: usize = 16 * 1024;
+
+/// Longest snippet of provider prose we forward to the UI.
+const BLOCK_PAGE_TEXT_MAX: usize = 400;
+
+/// Turn a provider's HTML block page into the sentence it was trying to say.
+///
+/// XUI/Xtream panels answer an over-limit or expired-token request with a
+/// styled HTML page — "Your account has reached the maximum connections",
+/// "Token expired", a Cloudflare challenge — and until now the relay threw
+/// that body away and substituted a guess. The guess is often wrong, and it is
+/// always less useful than the panel's own words, which is the single most
+/// diagnostic thing in the whole failure.
+///
+/// Deliberately crude: strip script/style, drop tags, decode the handful of
+/// entities these pages actually use, collapse whitespace. Returns None when
+/// nothing readable survives, so the caller keeps its generic wording.
+fn html_page_text(raw: &[u8]) -> Option<String> {
+    let source = String::from_utf8_lossy(&raw[..raw.len().min(BLOCK_PAGE_READ_MAX)]);
+    let lower = source.to_ascii_lowercase();
+
+    // Drop <script>/<style> bodies wholesale — they are never the message and
+    // a minified blob would otherwise swamp the snippet.
+    let mut stripped = String::with_capacity(source.len());
+    let mut at = 0usize;
+    while at < source.len() {
+        let next = ["<script", "<style"]
+            .iter()
+            .filter_map(|tag| lower[at..].find(tag).map(|i| (at + i, *tag)))
+            .min_by_key(|(i, _)| *i);
+        match next {
+            Some((start, tag)) => {
+                stripped.push_str(&source[at..start]);
+                let close = if tag == "<script" { "</script" } else { "</style" };
+                at = match lower[start..].find(close) {
+                    Some(i) => start + i,
+                    None => source.len(),
+                };
+            }
+            None => {
+                stripped.push_str(&source[at..]);
+                break;
+            }
+        }
+    }
+
+    // Tags out, one space in their place so words either side stay separate.
+    let mut text = String::with_capacity(stripped.len());
+    let mut in_tag = false;
+    for ch in stripped.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                text.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+
+    let text = text
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        // Last: decoding &amp; first would corrupt an encoded "&amp;lt;".
+        .replace("&amp;", "&");
+
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(if collapsed.chars().count() > BLOCK_PAGE_TEXT_MAX {
+        let cut: String = collapsed.chars().take(BLOCK_PAGE_TEXT_MAX).collect();
+        format!("{cut}…")
+    } else {
+        collapsed
+    })
+}
+
 async fn stream(
     State(state): State<RelayState>,
     headers: HeaderMap,
@@ -2188,9 +2565,19 @@ async fn stream(
         // same cool-down, or the media element's retries keep the limit
         // pinned exactly as they did for the explicit 429 case.
         let cooldown = note_rate_limited(&state, &host, None).await;
+        // Read the page. It is the provider telling us, in words, why it
+        // refused — "maximum connections reached", "token expired", a
+        // Cloudflare challenge — and substituting our own guess for it is how
+        // a specific, actionable failure became "something went wrong".
+        let provider_said = match upstream.bytes().await {
+            Ok(body) => html_page_text(&body),
+            Err(_) => None,
+        };
         log::warn!(
-            "[stream] provider sent HTML for media host={host} file={file} (likely connection/rate limit) — pausing upstream requests for {}s",
-            cooldown.as_secs()
+            "[stream] provider sent HTML for media host={host} file={file} status={} — pausing upstream requests for {}s — page said: {}",
+            status.as_u16(),
+            cooldown.as_secs(),
+            provider_said.as_deref().unwrap_or("(nothing readable)")
         );
         // Overwrite the "200 OK" already recorded above, which reads as
         // success in the debug window and hides the real cause.
@@ -2201,15 +2588,24 @@ async fn stream(
             format!("{host}/{file}"),
             Some(StatusCode::BAD_GATEWAY.as_u16()),
             Some(started.elapsed().as_millis() as u64),
-            Some(format!(
-                "provider sent an HTML block page, not video — pausing {}s",
-                cooldown.as_secs()
-            )),
+            Some(match provider_said.as_deref() {
+                Some(text) => format!("provider HTML block page (HTTP {}): {text}", status.as_u16()),
+                None => format!(
+                    "provider sent an HTML block page, not video — pausing {}s",
+                    cooldown.as_secs()
+                ),
+            }),
         )
         .await;
         return cors_text(
             StatusCode::BAD_GATEWAY,
-            "Provider returned an HTML page instead of video (likely a temporary connection limit). Try again shortly.".to_string(),
+            match provider_said.as_deref() {
+                Some(text) => format!(
+                    "The provider answered with a web page instead of video (HTTP {}). It said: “{text}”",
+                    status.as_u16()
+                ),
+                None => "Provider returned an HTML page instead of video (likely a temporary connection limit). Try again shortly.".to_string(),
+            },
         );
     }
 
@@ -2323,6 +2719,43 @@ async fn stream(
 // ---------------------------------------------------------------------------
 // /api/restream — live TV via ffmpeg → HLS
 // ---------------------------------------------------------------------------
+
+/// `POST /api/restream/stop` — tear down a live restream on demand.
+///
+/// Without this, nothing could ever stop an ffmpeg: the only teardown was the
+/// 120s idle reaper (`SESSION_TTL`) and the implicit kill when a DIFFERENT
+/// channel started. So closing the player, switching to VOD, or hls.js giving
+/// up and the app falling back to `direct-ts` all left ffmpeg pulling the
+/// provider for up to two more minutes with nobody watching — and on a
+/// one-slot account, the next thing the user did was refused.
+///
+/// `url` names the source to stop; omitting it stops every live session, which
+/// is what page-unload wants ("I am gone, release everything"). Idempotent, and
+/// a stop for something already gone is a success, so callers can fire it
+/// without first checking whether anything is running.
+async fn restream_stop(State(state): State<RelayState>, Query(q): Query<UrlQuery>) -> Response {
+    let stopped = match q.url.as_deref() {
+        Some(raw) => {
+            let target = match parse_proxy_target(Some(raw)) {
+                Ok(t) => t,
+                Err((status, msg)) => return cors_text(status, msg),
+            };
+            let id = session_id(target.as_str());
+            let existed = state.sessions.lock().await.contains_key(&id);
+            invalidate(&state, &id).await;
+            usize::from(existed)
+        }
+        None => {
+            let ids: Vec<String> = state.sessions.lock().await.keys().cloned().collect();
+            for id in &ids {
+                invalidate(&state, id).await;
+            }
+            ids.len()
+        }
+    };
+    log::info!("[restream] stop requested — {stopped} session(s) ended");
+    cors_text(StatusCode::OK, format!("stopped {stopped}"))
+}
 
 async fn restream_manifest(State(state): State<RelayState>, Query(q): Query<UrlQuery>) -> Response {
     let target = match parse_proxy_target(q.url.as_deref()) {
@@ -2718,8 +3151,20 @@ async fn get_or_start(
             }
         }
     }
-    // Drop any unhealthy session before starting fresh.
+    // Drop any unhealthy session before starting fresh — and stop every OTHER
+    // session BEFORE spawning, not after.
+    //
+    // ffmpeg holds a provider connection for as long as it lives, so starting
+    // the new channel first left the previous channel's ffmpeg pulling the
+    // provider across the whole startup: normally 2-5s, but up to ~40s when the
+    // copy attempt burns its deadline and falls through to transcode. On an
+    // account with one connection slot, that overlap IS the failure — the panel
+    // answers the second request with a block page ("maximum connections",
+    // "token expired") instead of video, and nobody was watching the old stream
+    // anyway. Order is the entire fix; the same reasoning is why remuxSource.ts
+    // aborts its previous fetch before opening the next one.
     invalidate(state, &id).await;
+    stop_other_sessions(state, &id).await;
 
     // First attempt: copy (cheap) while detecting the source codecs from
     // ffmpeg's input dump. If the source isn't browser-native (e.g. HEVC video),
@@ -2740,10 +3185,6 @@ async fn get_or_start(
                 .map_err(start_error_message)?
         }
     };
-    // The player shows one stream at a time, so a new live channel means the
-    // previous one is no longer watched — stop its ffmpeg now instead of waiting
-    // for the idle reaper (also frees the provider's connection slot).
-    stop_other_sessions(state, &id).await;
     Ok(session)
 }
 
@@ -2968,9 +3409,22 @@ async fn invalidate(state: &RelayState, id: &str) {
     }
 }
 
+/// How long to wait for a segment we are willing to publish.
+///
+/// This used to be 5s and to accept the playlist the instant it contained
+/// `#EXTM3U` — which meant handing hls.js a one-entry list naming seg_000, the
+/// one segment with an audio-only head (see `FIRST_SEGMENT`). Waiting for
+/// seg_001 costs at most one source GOP, and the GOP is exactly what the old
+/// 5s budget could not cover: the copy path's own comment puts them at 5-10s.
+/// The frontend allows 35s for a restream to start (RESTREAM_STARTUP_TIMEOUT_MS
+/// in VideoPlayer.tsx), so this stays well inside the budget it must not
+/// exceed — a timeout here costs a whole extra provider dial via the retry
+/// ladder in restream_manifest.
+const MANIFEST_READY_TIMEOUT: Duration = Duration::from_millis(15_000);
+
 async fn read_manifest(session: &Arc<Session>) -> Result<String, String> {
     let path = session.manifest_path();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(5_000);
+    let deadline = tokio::time::Instant::now() + MANIFEST_READY_TIMEOUT;
     loop {
         if session
             .child
@@ -2984,7 +3438,9 @@ async fn read_manifest(session: &Arc<Session>) -> Result<String, String> {
             return Err("ffmpeg restream stopped unexpectedly".to_string());
         }
         if let Ok(content) = tokio::fs::read_to_string(&path).await {
-            if content.contains("#EXTM3U") {
+            // Not just "the file exists": it must name a segment that survives
+            // rewrite_manifest, or we would publish an empty playlist.
+            if content.contains("#EXTM3U") && publishable_segment_count(&content) > 0 {
                 return Ok(content);
             }
         }
@@ -3030,20 +3486,105 @@ async fn read_segment(session: &Arc<Session>, file_name: &str) -> Result<Vec<u8>
 
 /// Rewrite bare segment file names in the HLS manifest to relay URLs:
 /// `seg_000.ts` -> `/api/restream/<sessionId>/seg_000.ts`.
-fn rewrite_manifest(content: &str, session_id: &str) -> String {
+/// The one segment that can legitimately contain no picture.
+///
+/// `-c:v copy` cannot cut on `-hls_time`; it can only split on the SOURCE's
+/// keyframes, so a live join lands mid-GOP. ffmpeg then drops the leading
+/// non-key video frames (`copyinkf` is off by default) but keeps every audio
+/// frame, and segment 0 opens with an audio-only head as long as the source
+/// GOP. Measured against the relay's own argv on a mid-GOP join:
+///
+/// ```text
+/// seg_000.ts  first audio pts = 1.400000
+/// seg_000.ts  first video pts = 8.567167 (keyframe)   -> 7.17s of audio, no video
+/// seg_001.ts  first audio pts = 18.489900
+/// seg_001.ts  first video pts = 18.567167 (keyframe)  -> 77ms apart, clean
+/// ```
+///
+/// Every later segment starts on a keyframe. Only seg_000 is ever bad, and it
+/// is bad by construction rather than by accident.
+const FIRST_SEGMENT: &str = "seg_000.ts";
+
+/// Per-segment tags, which belong to the URI that follows them and must be
+/// dropped with it. Everything else at the top of the playlist is a header.
+const SEGMENT_TAGS: [&str; 4] = [
+    "#EXTINF",
+    "#EXT-X-PROGRAM-DATE-TIME",
+    "#EXT-X-DISCONTINUITY",
+    "#EXT-X-BYTERANGE",
+];
+
+/// Segments in `content` that we are willing to publish (i.e. excluding the
+/// audio-only-headed seg_000). `read_manifest` waits for this to be non-zero.
+fn publishable_segment_count(content: &str) -> usize {
     content
         .lines()
-        .map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.contains("://") {
-                line.to_string()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| l.split('?').next().unwrap_or(l) != FIRST_SEGMENT)
+        .count()
+}
+
+/// Point the playlist at our own segment route, and withhold seg_000.
+///
+/// Dropping it is the whole fix for "audio plays, screen stays black, then the
+/// player reloads itself and works". hls.js was handed a one-entry playlist
+/// naming the one segment with an audio-only head, so it had nothing else to
+/// start from; the frame watchdog then gave up at ~6s, roughly a second before
+/// the first real frame would have arrived, and the reload only succeeded
+/// because by then the session was warm and the playlist had clean segments.
+///
+/// `#EXT-X-MEDIA-SEQUENCE` is bumped to match, or hls.js's sequence accounting
+/// drifts by one across reloads. Once the sliding window has moved past
+/// seg_000 this is a no-op.
+fn rewrite_manifest(content: &str, session_id: &str) -> String {
+    let drop_first = content
+        .lines()
+        .map(str::trim)
+        .any(|l| !l.starts_with('#') && l.split('?').next().unwrap_or(l) == FIRST_SEGMENT);
+
+    let mut out: Vec<String> = Vec::new();
+    // Tags seen since the last URI — emitted with it, or discarded with it.
+    let mut pending: Vec<String> = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push(line.to_string());
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if SEGMENT_TAGS.iter().any(|t| trimmed.starts_with(t)) {
+                pending.push(line.to_string());
+            } else if drop_first && trimmed.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+                let n: u64 = trimmed
+                    .trim_start_matches("#EXT-X-MEDIA-SEQUENCE:")
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                out.push(format!("#EXT-X-MEDIA-SEQUENCE:{}", n + 1));
             } else {
-                let file_name = trimmed.split('?').next().unwrap_or(trimmed);
-                format!("/api/restream/{session_id}/{file_name}")
+                out.push(line.to_string());
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            continue;
+        }
+
+        let file_name = trimmed.split('?').next().unwrap_or(trimmed);
+        if drop_first && file_name == FIRST_SEGMENT {
+            pending.clear();
+            continue;
+        }
+        out.append(&mut pending);
+        if trimmed.contains("://") {
+            out.push(line.to_string());
+        } else {
+            out.push(format!("/api/restream/{session_id}/{file_name}"));
+        }
+    }
+    // A trailing tag with no URI yet (ffmpeg writing mid-segment) is kept, so
+    // the playlist we publish stays a faithful prefix of the real one.
+    out.append(&mut pending);
+    out.join("\n")
 }
 
 async fn reap_idle(sessions: &Arc<Mutex<HashMap<String, Arc<Session>>>>) {
@@ -3331,6 +3872,103 @@ mod tests {
         assert!(remaining <= RATE_LIMIT_COOLDOWN && remaining > Duration::from_secs(0));
     }
 
+    /// Verbatim from a real relay run against a mid-GOP live join — the one
+    /// whose seg_000 carried 7.17s of audio with no picture.
+    const REAL_MANIFEST: &str = "#EXTM3U\n\
+#EXT-X-VERSION:3\n\
+#EXT-X-TARGETDURATION:10\n\
+#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXT-X-DISCONTINUITY\n\
+#EXTINF:10.000000,\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-08-26T02:01:24.931+0300\n\
+seg_000.ts\n\
+#EXTINF:10.000000,\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-08-26T02:01:34.931+0300\n\
+seg_001.ts\n\
+#EXTINF:10.000000,\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-08-26T02:01:44.931+0300\n\
+seg_002.ts\n";
+
+    #[test]
+    fn manifest_drops_the_audio_only_first_segment_and_its_tags() {
+        let out = rewrite_manifest(REAL_MANIFEST, "abc123");
+        assert!(!out.contains("seg_000.ts"), "{out}");
+        assert!(out.contains("/api/restream/abc123/seg_001.ts"), "{out}");
+        assert!(out.contains("/api/restream/abc123/seg_002.ts"), "{out}");
+        // seg_000's own tags must go with it, or the remaining segments inherit
+        // a duration and a wall-clock time that are not theirs.
+        assert_eq!(out.matches("#EXTINF").count(), 2, "{out}");
+        assert_eq!(out.matches("#EXT-X-PROGRAM-DATE-TIME").count(), 2, "{out}");
+        assert!(!out.contains("02:01:24.931"), "{out}");
+        assert!(!out.contains("#EXT-X-DISCONTINUITY"), "{out}");
+        // Dropping a segment without bumping this drifts hls.js's sequence
+        // accounting by one on every reload.
+        assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:1"), "{out}");
+        // Headers are untouched.
+        assert!(out.starts_with("#EXTM3U"), "{out}");
+        assert!(out.contains("#EXT-X-TARGETDURATION:10"), "{out}");
+    }
+
+    #[test]
+    fn manifest_is_untouched_once_the_window_slides_past_seg_000() {
+        let later = "#EXTM3U\n\
+#EXT-X-VERSION:3\n\
+#EXT-X-TARGETDURATION:10\n\
+#EXT-X-MEDIA-SEQUENCE:7\n\
+#EXTINF:10.000000,\n\
+seg_007.ts\n\
+#EXTINF:10.000000,\n\
+seg_008.ts\n";
+        let out = rewrite_manifest(later, "abc123");
+        assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:7"), "{out}");
+        assert!(out.contains("/api/restream/abc123/seg_007.ts"), "{out}");
+        assert_eq!(out.matches("#EXTINF").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn absolute_segment_urls_are_left_alone() {
+        let m = "#EXTM3U\n#EXTINF:2.0,\nhttps://cdn.example/seg_009.ts\n";
+        assert!(rewrite_manifest(m, "abc123").contains("https://cdn.example/seg_009.ts"));
+    }
+
+    #[test]
+    fn publishable_count_ignores_the_first_segment() {
+        // A playlist holding ONLY seg_000 has nothing worth publishing yet —
+        // this is what read_manifest waits on instead of returning a one-entry
+        // list that names the audio-only segment.
+        let only_first = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:10.000000,\nseg_000.ts\n";
+        assert_eq!(publishable_segment_count(only_first), 0);
+        assert_eq!(publishable_segment_count(REAL_MANIFEST), 2);
+    }
+
+    #[test]
+    fn html_block_page_yields_the_providers_own_words() {
+        // Shape of a real XUI over-limit page: styling and script around one
+        // sentence that is the only thing worth showing the user.
+        let page = br#"<html><head><style>.a{color:red}</style>
+            <script>var x = 1 < 2;</script></head>
+            <body><div class="msg">Your account has reached the
+            maximum &amp; allowed connections</div></body></html>"#;
+        assert_eq!(
+            html_page_text(page).as_deref(),
+            Some("Your account has reached the maximum & allowed connections"),
+        );
+    }
+
+    #[test]
+    fn html_block_page_without_prose_falls_back_to_none() {
+        assert_eq!(html_page_text(b"<html><body><br/></body></html>"), None);
+        assert_eq!(html_page_text(b""), None);
+    }
+
+    #[test]
+    fn html_block_page_text_is_bounded() {
+        let long = format!("<p>{}</p>", "word ".repeat(500));
+        let text = html_page_text(long.as_bytes()).expect("prose");
+        assert!(text.chars().count() <= BLOCK_PAGE_TEXT_MAX + 1, "{}", text.chars().count());
+        assert!(text.ends_with('…'));
+    }
+
     #[test]
     fn range_parsing() {
         assert_eq!(parse_range("bytes=0-"), Some((0, None)));
@@ -3360,6 +3998,54 @@ mod tests {
         // Unknown total: cannot synthesize resumed-stream headers later.
         assert_eq!(parse_content_range("bytes 0-100/*"), None);
         assert_eq!(parse_content_range("garbage"), None);
+    }
+
+    #[test]
+    fn ffmpeg_duration_parsing() {
+        assert_eq!(
+            parse_ffmpeg_duration("  Duration: 00:48:21.01, start: 0.000000, bitrate: 3095 kb/s"),
+            Some(2901.01)
+        );
+        assert_eq!(parse_ffmpeg_duration("  Duration: 01:00:00.00, start: 0"), Some(3600.0));
+        // Live sources report N/A — must not be mistaken for zero.
+        assert_eq!(parse_ffmpeg_duration("  Duration: N/A, bitrate: N/A"), None);
+        assert_eq!(parse_ffmpeg_duration("Stream #0:0: Video: h264"), None);
+    }
+
+    #[test]
+    fn progress_out_time_gives_the_keyframe_offset() {
+        // `-ss 305` landing on a keyframe at 299.94 reports exactly K - T.
+        let offset = parse_progress_out_time("out_time_us=-5060313").unwrap();
+        assert!((offset - -5.060313).abs() < 1e-9);
+        assert!((305.0 + offset - 299.939687).abs() < 1e-6);
+        // Sequential start: no snap.
+        assert_eq!(parse_progress_out_time("out_time_us=0"), Some(0.0));
+        assert_eq!(parse_progress_out_time("out_time_us=N/A"), None);
+        assert_eq!(parse_progress_out_time("frame=42"), None);
+    }
+
+    #[test]
+    fn remux_args_copy_and_never_transcode() {
+        let args = build_remux_ffmpeg_args("http://example.com/a.mkv", 0.0);
+        let joined = args.join(" ");
+        assert!(joined.contains("-c:v copy"), "video must never be re-encoded: {joined}");
+        // Audio is the one thing we do encode — see the note on the args.
+        assert!(joined.contains("-c:a aac"), "audio must be normalised: {joined}");
+        assert!(joined.contains("-ac 2"), "audio must be stereo: {joined}");
+        assert!(joined.contains("frag_keyframe+delay_moov"), "empty_moov drops the start offsets and desyncs audio: {joined}");
+        assert!(!joined.contains("empty_moov"));
+        assert!(joined.contains("-progress pipe:2"));
+        // The live path's timestamp repair would discard good Matroska timing.
+        assert!(!joined.contains("genpts"));
+        // No -ss when starting from the beginning.
+        assert!(!args.iter().any(|a| a == "-ss"));
+
+        let seeked = build_remux_ffmpeg_args("http://example.com/a.mkv", 305.0);
+        let i = seeked.iter().position(|a| a == "-ss").expect("-ss present");
+        assert_eq!(seeked[i + 1], "305.000");
+        // -ss must precede -i to seek by keyframe index rather than decoding.
+        let input = seeked.iter().position(|a| a == "-i").unwrap();
+        assert!(i < input, "-ss must come before -i");
     }
 
     #[test]

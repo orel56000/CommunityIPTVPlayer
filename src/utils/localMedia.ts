@@ -26,7 +26,7 @@ const VIDEO_EXTENSIONS = new Set([
 const SUBTITLE_EXTENSIONS = new Set(["srt", "vtt", "ass", "ssa"]);
 
 /** Extensions the browser has no chance with, mapped for a clearer warning. */
-const EXTENSION_MIME: Record<string, string> = {
+export const EXTENSION_MIME: Record<string, string> = {
   mp4: "video/mp4",
   m4v: "video/mp4",
   mov: "video/quicktime",

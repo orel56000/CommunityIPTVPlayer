@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Cast,
+  Check,
+  Copy,
   Download,
   Loader2,
   Maximize,
@@ -30,6 +32,11 @@ export interface PlayerOverlayProps {
   title: string;
   loading: boolean;
   error: string | null;
+  /**
+   * Full JSON failure report shown behind a "details" toggle under the error.
+   * Credentials are already redacted by the caller.
+   */
+  errorDetail?: string | null;
   isPlaying: boolean;
   isLive: boolean;
   isFullscreen: boolean;
@@ -112,10 +119,56 @@ const FIT_MODES: { value: VideoFitMode; label: string; title: string }[] = [
   { value: "fill", label: "Stretch", title: "Stretch — fill exactly, may distort the picture" },
 ];
 
+/**
+ * The failure report, one click away from the error message.
+ *
+ * The packaged app has no devtools, so "it's in the console" meant the detail
+ * was unreachable exactly where it mattered: on the machine that hit the
+ * failure. Collapsed by default so the ordinary case still reads as one short
+ * sentence, and copyable in one press because the next thing anyone does with
+ * it is paste it somewhere.
+ */
+const ErrorDetails = ({ detail }: { detail: string }) => {
+  const [copied, setCopied] = useState<"idle" | "ok" | "failed">("idle");
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(detail);
+      setCopied("ok");
+    } catch {
+      setCopied("failed");
+    }
+    window.setTimeout(() => setCopied("idle"), 2000);
+  };
+
+  return (
+    <details className="group rounded-md bg-slate-950/85 text-xs text-slate-300 shadow-lg">
+      <summary className="cursor-pointer select-none list-none px-3 py-1.5 text-[11px] font-medium text-slate-400 transition hover:text-slate-200">
+        <span className="group-open:hidden">Show technical details</span>
+        <span className="hidden group-open:inline">Hide technical details</span>
+      </summary>
+      <div className="border-t border-white/10 px-3 py-2">
+        <button
+          type="button"
+          onClick={() => void copy()}
+          className="mb-2 inline-flex items-center gap-1.5 rounded border border-white/15 px-2 py-1 text-[11px] text-slate-300 transition hover:bg-white/10"
+        >
+          {copied === "ok" ? <Check size={12} /> : <Copy size={12} />}
+          {copied === "ok" ? "Copied" : copied === "failed" ? "Copy failed" : "Copy report"}
+        </button>
+        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-300">
+          {detail}
+        </pre>
+      </div>
+    </details>
+  );
+};
+
 export const PlayerOverlay = ({
   title,
   loading,
   error,
+  errorDetail = null,
   isPlaying,
   isLive,
   isFullscreen,
@@ -379,23 +432,26 @@ export const PlayerOverlay = ({
           </div>
         ) : null}
         {error ? (
-          onErrorAction ? (
-            <button
-              type="button"
-              className="pointer-events-auto mb-4 inline-flex max-w-md items-center gap-2 rounded-md bg-rose-950/90 px-3 py-2 text-left text-sm text-rose-100 shadow-lg transition hover:bg-rose-900/95"
-              onClick={onErrorAction}
-            >
-              <AlertTriangle size={16} className="shrink-0" />
-              <span className="min-w-0">
-                {error}
-                {errorActionLabel ? <span className="ml-1 font-semibold underline decoration-rose-200/50">{errorActionLabel}</span> : null}
-              </span>
-            </button>
-          ) : (
-            <div className="pointer-events-auto mb-4 inline-flex max-w-md items-center gap-2 rounded-md bg-rose-950/90 px-3 py-2 text-sm text-rose-100 shadow-lg">
-              <AlertTriangle size={16} /> {error}
-            </div>
-          )
+          <div className="pointer-events-auto mb-4 flex w-full max-w-md flex-col items-stretch gap-1">
+            {onErrorAction ? (
+              <button
+                type="button"
+                className="inline-flex items-center gap-2 rounded-md bg-rose-950/90 px-3 py-2 text-left text-sm text-rose-100 shadow-lg transition hover:bg-rose-900/95"
+                onClick={onErrorAction}
+              >
+                <AlertTriangle size={16} className="shrink-0" />
+                <span className="min-w-0">
+                  {error}
+                  {errorActionLabel ? <span className="ml-1 font-semibold underline decoration-rose-200/50">{errorActionLabel}</span> : null}
+                </span>
+              </button>
+            ) : (
+              <div className="inline-flex items-center gap-2 rounded-md bg-rose-950/90 px-3 py-2 text-sm text-rose-100 shadow-lg">
+                <AlertTriangle size={16} /> {error}
+              </div>
+            )}
+            {errorDetail ? <ErrorDetails detail={errorDetail} /> : null}
+          </div>
         ) : null}
         {showCenterBigPlay ? (
           <button

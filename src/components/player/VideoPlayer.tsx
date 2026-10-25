@@ -10,7 +10,9 @@ import { CastDevicePicker } from "./CastDevicePicker";
 import { useCreditsDetection } from "../../hooks/useCreditsDetection";
 import { useSubtitles } from "../../hooks/useSubtitles";
 import { offsetForMatch } from "../../utils/subtitles";
-import { guessVideoMime, isSubtitleFile, isVideoFile } from "../../utils/localMedia";
+import { attachRemuxSource, type RemuxSource } from "../../utils/remuxSource";
+import { buildRemuxUrl } from "../../utils/xtreamStreamUrl";
+import { EXTENSION_MIME, guessVideoMime, isSubtitleFile, isVideoFile } from "../../utils/localMedia";
 import { DEFAULT_CREDITS_CONFIG } from "../../utils/creditsDetection";
 import {
   creditsContentId,
@@ -22,9 +24,16 @@ import {
 import { downloadMediaFile, isHlsUrl } from "../../utils/downloadStream";
 import { categoryForSection, writeHttpsCapability } from "../../utils/httpsCapability";
 import { servedByLocalRelay } from "../../utils/relayDiscovery";
-import { toRelayUrl } from "../../utils/secureUrl";
+import { isRelayUrl, toRelayUrl } from "../../utils/secureUrl";
 import { formatDuration } from "../../utils/time";
-import { buildLivePlaybackAttempts, toXtreamTsUrl } from "../../utils/xtreamStreamUrl";
+import {
+  diagnosticFailureCode,
+  formatPlaybackReport,
+  headlineReason,
+  playbackErrorMessage,
+  type PlaybackMode,
+} from "../../utils/playbackDiagnostics";
+import { buildLivePlaybackAttempts, stopRestream, toXtreamTsUrl } from "../../utils/xtreamStreamUrl";
 import { CreditsDebugPanel } from "./CreditsDebugPanel";
 import { CreditsOverlay } from "./CreditsOverlay";
 import { PlayerNavBar } from "./PlayerNavBar";
@@ -100,21 +109,37 @@ const shouldUseHlsEngine = (url: string): boolean => {
 
 const canUseMpegTsEngine = (): boolean => mpegts.isSupported() && Boolean(mpegts.getFeatureList().mseLivePlayback);
 
+/**
+ * Containers the engine can genuinely open on its own.
+ *
+ * This list used to include mkv, avi, mpg and mpeg, which is the false positive
+ * that hid the bug: WKWebView has no demuxer for any of them, so they were
+ * handed straight to <video> and failed before the first frame. Proven with two
+ * clips differing only in container — the mp4 played, the mkv did not.
+ */
 const isKnownNativeVideoUrl = (url: string): boolean =>
-  /\.(mp4|m4v|webm|mov|avi|mkv|mpg|mpeg)(\?|$)/i.test(url.toLowerCase());
+  /\.(mp4|m4v|webm|mov)(\?|$)/i.test(url.toLowerCase());
 
-type PlaybackMode = "hls" | "mpegts" | "native";
+/** Containers that need a server-side stream copy into fMP4 first. */
+const needsRemux = (url: string): boolean =>
+  /\.(mkv|avi|wmv|flv|mpg|mpeg|m2ts)(\?|$)/i.test(url.toLowerCase());
+
+
 
 const resolvePlaybackMode = (url: string, section: PlaylistItem["section"]): PlaybackMode => {
   if (section === "live") return "hls";
   if (shouldUseHlsEngine(url)) return "hls";
   if (isTransportStreamUrl(url) && canUseMpegTsEngine()) return "mpegts";
+  // After live/HLS/TS so those paths are untouched, and before the native
+  // check so mp4/m4v/mov/webm keep the zero-cost byte path with all of the
+  // relay's warm-stream, ring and cache machinery behind it.
+  if (needsRemux(url) && typeof MediaSource !== "undefined") return "remux";
   if (isKnownNativeVideoUrl(url)) return "native";
   return "native";
 };
 
 const modeLabel = (mode: PlaybackMode): string =>
-  mode === "hls" ? "hls.js" : mode === "mpegts" ? "mpegts.js" : "native-video";
+  mode === "hls" ? "hls.js" : mode === "mpegts" ? "mpegts.js" : mode === "remux" ? "remux-mse" : "native-video";
 
 /** hls.js tuning for live TV — prioritize smooth playback over minimum latency. */
 const createLiveHls = (): Hls =>
@@ -231,47 +256,41 @@ const describePayloadKind = (kind: StreamPayloadKind): string => {
   }
 };
 
-// User-facing playback errors are intentionally generic: a short "try again"
-// with a stable numeric code. The full technical detail (provider debug page,
-// codec/container mismatch, CORS, etc.) is still written to the console by
-// logPlaybackReport, so the code alone is enough to look up what happened.
-const GENERIC_PLAYBACK_MESSAGE = "Something went wrong, please try again later";
-const playbackErrorMessage = (code: number): string => `${GENERIC_PLAYBACK_MESSAGE} (#${code})`;
-
 /**
- * Map a stream diagnostic to a stable error code. The mapping (not the wording)
- * is what identifies the failure:
- *   1 XUI.one debug page · 2 Cloudflare challenge · 3 other HTML page ·
- *   4 .m3u8 URL serving MPEG-TS · 5 .m3u8 URL not returning a manifest ·
- *   6 .ts URL returning a manifest · 7 fetch/CORS failure · 8 non-HLS payload ·
- *   10 video track present but no frames rendered (WKWebView layer stall).
+ * Name the container when the engine simply cannot open it.
+ *
+ * WKWebView plays H.264/AAC happily but has no Matroska demuxer at all, so a
+ * perfectly ordinary .mkv fails before a single frame — and every diagnostic
+ * downstream of that just reports "something went wrong". Verified with two
+ * clips that differed ONLY in container: the MP4 played, the MKV did not.
+ * Advisory only: we ask the engine rather than assume, and we never use this to
+ * block playback, because canPlayType is conservative and guesses "no" on
+ * things that sometimes work.
  */
-const diagnosticFailureCode = (
-  diagnostic: Record<string, unknown>,
-  playbackMode: PlaybackMode,
-): number | null => {
-  const preview = String(diagnostic.bodyPreviewText ?? "").toLowerCase();
-  const payloadKind = diagnostic.payloadKind;
-  const urlExtension = String(diagnostic.urlExtension ?? "");
-
-  if (preview.includes("xui.one") && preview.includes("debug mode")) return 1;
-  if (payloadKind === "html") {
-    return preview.includes("cloudflare") || preview.includes("just a moment") ? 2 : 3;
-  }
-  if (urlExtension === "m3u8" && payloadKind === "mpegts") return 4;
-  if (urlExtension === "m3u8" && payloadKind !== "hls-manifest" && diagnostic.probeFetch === "ok") return 5;
-  if (urlExtension === "ts" && payloadKind === "hls-manifest") return 6;
-  if (diagnostic.probeFetch === "failed") return 7;
-  if (playbackMode === "hls" && payloadKind !== "hls-manifest" && payloadKind !== "unknown") return 8;
-  return null;
+const unsupportedContainerMessage = (url: string): string | null => {
+  if (typeof document === "undefined") return null;
+  // Containers we remux are NOT the problem — saying so would mask the real
+  // failure exactly the way the old numeric codes did.
+  if (needsRemux(url)) return null;
+  const extension = url.match(/\.([a-z0-9]+)(?:\?|$)/i)?.[1]?.toLowerCase();
+  if (!extension) return null;
+  const mime = EXTENSION_MIME[extension];
+  if (!mime) return null;
+  if (document.createElement("video").canPlayType(mime) !== "") return null;
+  return `This file is a .${extension} (${mime}) — a container this player cannot open. The video inside may be fine; it is the wrapper that is unsupported.`;
 };
 
 const userMessageFromDiagnostic = (
   diagnostic: Record<string, unknown>,
   playbackMode: PlaybackMode,
 ): string | null => {
+  const url = typeof diagnostic.playbackUrl === "string" ? diagnostic.playbackUrl : "";
+  // Ahead of the numeric codes: if the container itself is unopenable, that IS
+  // the answer, and a code number would only obscure it.
+  const container = url ? unsupportedContainerMessage(url) : null;
+  if (container) return container;
   const code = diagnosticFailureCode(diagnostic, playbackMode);
-  return code == null ? null : playbackErrorMessage(code);
+  return code == null ? null : playbackErrorMessage(code, headlineReason(diagnostic));
 };
 
 const resolveLiveFailureMessage = (
@@ -280,26 +299,55 @@ const resolveLiveFailureMessage = (
 ): string => {
   if (options.userMessage) return options.userMessage;
   // #9 = generic playback failure with no more specific diagnostic.
-  return userMessageFromDiagnostic(diagnostic, "hls") ?? playbackErrorMessage(9);
+  return (
+    userMessageFromDiagnostic(diagnostic, "hls") ??
+    playbackErrorMessage(9, headlineReason(diagnostic))
+  );
 };
 
-/** Fetch first bytes of the resolved playback URL and return a paste-friendly diagnostic object. */
-const diagnoseStreamUrl = async (url: string): Promise<Record<string, unknown>> => {
-  const urlExtension = url.match(/\.([a-z0-9]+)(?:\?|$)/i)?.[1]?.toLowerCase() ?? "none";
-  const crossOrigin = isCrossOriginStream(url);
+/**
+ * Fetch the first bytes of the stream and return a paste-friendly diagnostic.
+ *
+ * `probeUrl` is what the media engine actually loaded — normally the relay
+ * wrapper. Probing the bare provider URL instead (which this used to do) is a
+ * guaranteed cross-origin `TypeError: Failed to fetch` for every provider on
+ * earth, so EVERY failure came back as code 7 "fetch/CORS failure" and the
+ * relay's own answer — the status, the block page, the provider's words — was
+ * never looked at. `sourceUrl` stays the provider URL, because the extension
+ * and container checks are about the media, not about the wrapper.
+ */
+const diagnoseStreamUrl = async (
+  probeUrl: string,
+  sourceUrl: string = probeUrl,
+): Promise<Record<string, unknown>> => {
+  const urlExtension = sourceUrl.match(/\.([a-z0-9]+)(?:\?|$)/i)?.[1]?.toLowerCase() ?? "none";
+  const crossOrigin = isCrossOriginStream(probeUrl);
   const base: Record<string, unknown> = {
-    streamUrl: url,
-    playbackUrl: url,
-    scheme: /^https:/i.test(url) ? "https" : /^http:/i.test(url) ? "http" : "other",
+    streamUrl: sourceUrl,
+    playbackUrl: sourceUrl,
+    probeUrl,
+    scheme: /^https:/i.test(sourceUrl) ? "https" : /^http:/i.test(sourceUrl) ? "http" : "other",
     urlExtension,
     crossOrigin,
     pageOrigin: window.location.origin,
   };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
+  // Long enough to outlast the relay's own deliberate stalls. relay.rs waits
+  // UPSTREAM_HEADERS_TIMEOUT (12s) for the provider to answer and can hold a
+  // request through a cool-down for RATE_LIMIT_TOTAL_STALL (15s), so the old 6s
+  // budget aborted during ordinary back-pressure and reported it as a fetch
+  // failure — inventing a network fault that was never there. Capped rather
+  // than made generous: this only delays the error box on an attempt that has
+  // already failed, and a timeout is now its own diagnosis rather than a lie.
+  const PROBE_TIMEOUT_MS = 15000;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, PROBE_TIMEOUT_MS);
   try {
-    const response = await fetch(url, {
+    const response = await fetch(probeUrl, {
       method: "GET",
       headers: { Range: "bytes=0-2047", Accept: "*/*" },
       cache: "no-store",
@@ -324,6 +372,11 @@ const diagnoseStreamUrl = async (url: string): Promise<Record<string, unknown>> 
       ...base,
       probeFetch: "ok",
       httpStatus: response.status,
+      httpStatusText: response.statusText,
+      // Our own relay explains its refusals in plain text (e.g. it quotes the
+      // provider's block page back to us). Surfacing it separately keeps that
+      // sentence out of the "is this video?" payload guessing entirely.
+      relayMessage: response.status >= 400 ? preview.text || null : null,
       contentType,
       contentLength: response.headers.get("content-length"),
       payloadKind,
@@ -341,11 +394,13 @@ const diagnoseStreamUrl = async (url: string): Promise<Record<string, unknown>> 
     clearTimeout(timer);
     return {
       ...base,
-      probeFetch: "failed",
+      probeFetch: timedOut ? "timeout" : "failed",
       fetchError: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-      likelyCause: crossOrigin
-        ? "CORS block or network error on cross-origin fetch from browser"
-        : "Network error reaching stream URL",
+      likelyCause: timedOut
+        ? `No response within ${PROBE_TIMEOUT_MS / 1000}s — the provider never answered, or the relay is holding the request through a rate-limit cool-down`
+        : crossOrigin
+          ? "CORS block or network error on cross-origin fetch from browser"
+          : "Network error reaching stream URL",
     };
   }
 };
@@ -393,6 +448,7 @@ export const VideoPlayer = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const remuxRef = useRef<RemuxSource | null>(null);
   const mpegtsRef = useRef<ReturnType<typeof mpegts.createPlayer> | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
@@ -426,6 +482,10 @@ export const VideoPlayer = ({
   const [cssFullscreen, setCssFullscreen] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  // The full failure report for the error box's "details" disclosure. Kept
+  // beside the message rather than only in the console, which the packaged app
+  // has no way to open.
+  const [localErrorDetail, setLocalErrorDetail] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [buffered, setBuffered] = useState(0);
@@ -1056,6 +1116,7 @@ export const VideoPlayer = ({
       const message = "You are not connected to a Community IPTV Player backend.";
       setLoading(false);
       setLocalError(message);
+      setLocalErrorDetail(null);
       onErrorRef.current(message);
       onPlayingStateRef.current(false);
       return;
@@ -1064,6 +1125,7 @@ export const VideoPlayer = ({
     void retryNonce;
     setLoading(true);
     setLocalError(null);
+    setLocalErrorDetail(null);
     onErrorRef.current(null);
     setCurrentTime(0);
     setDuration(0);
@@ -1104,6 +1166,7 @@ export const VideoPlayer = ({
       // Playback genuinely (re)started — clear any stale error, e.g. a slow
       // restream that recovered, or "press play to start" after a manual play.
       setLocalError(null);
+      setLocalErrorDetail(null);
       onErrorRef.current(null);
     };
     const onPause = () => {
@@ -1142,6 +1205,10 @@ export const VideoPlayer = ({
     let liveAttempts: ReturnType<typeof buildLivePlaybackAttempts> = [];
     let liveAttemptIndex = 0;
     let activeLiveAttempts: ReturnType<typeof buildLivePlaybackAttempts> = [];
+    // Set by the effect cleanup. `startLiveAttempt` now awaits the relay before
+    // opening the next engine, so the item can change mid-flight; without this
+    // the abandoned attempt would attach itself to the new item's element.
+    let tornDown = false;
 
     const category = categoryForSection(item.section);
     let testingHttps = false;
@@ -1207,12 +1274,18 @@ export const VideoPlayer = ({
         // connection is free again). Prefer the URL of the attempt that failed.
         const hasDiagnostic = existingDiagnostic && Object.keys(existingDiagnostic).length > 0;
         const diagTarget = typeof extra?.playbackUrl === "string" ? extra.playbackUrl : playbackUrl;
-        const diagnostic = hasDiagnostic ? existingDiagnostic : await diagnoseStreamUrl(diagTarget);
+        // Probe through the relay, exactly as the engine loaded it — anything
+        // already pointing at /api/* is left alone so we never ask the relay to
+        // proxy itself.
+        const probeTarget = isRelayUrl(diagTarget) ? diagTarget : toRelayUrl(diagTarget);
+        const diagnostic = hasDiagnostic
+          ? existingDiagnostic
+          : await diagnoseStreamUrl(probeTarget, diagTarget);
         const attemptsTried = activeLiveAttempts.slice(0, liveAttemptIndex + 1).map((a) => a.label);
         const userMessage = resolveLiveFailureMessage(diagnostic, {
           userMessage: typeof extra?.userMessage === "string" ? extra.userMessage : undefined,
         });
-        logPlaybackReport(
+        const report = logPlaybackReport(
           reason,
           {
             ...playbackContext,
@@ -1223,6 +1296,7 @@ export const VideoPlayer = ({
           diagnostic,
         );
         setLocalError(userMessage);
+        setLocalErrorDetail(formatPlaybackReport(report));
         onErrorRef.current(userMessage);
         setLoading(false);
       })();
@@ -1272,19 +1346,29 @@ export const VideoPlayer = ({
       video.load();
       setLoading(true);
       setLocalError(null);
+      setLocalErrorDetail(null);
       onErrorRef.current(null);
     };
 
     let latestDiagnostic: Record<string, unknown> = {};
 
-    const startLiveAttempt = (attemptIndex: number) => {
+    const startLiveAttempt = async (attemptIndex: number) => {
       const attempt = activeLiveAttempts[attemptIndex];
       if (!attempt) {
         failPlayback("no-live-attempts");
         return;
       }
+      const previous = activeLiveAttempts[liveAttemptIndex];
       liveAttemptIndex = attemptIndex;
       prepareVideo();
+      // Leaving a restream: its ffmpeg is still holding a provider connection,
+      // and the next attempt is about to open one of its own. Awaiting the stop
+      // is the whole point — starting first is exactly the overlap that makes a
+      // one-slot account refuse the second request with a block page.
+      if (previous && previous !== attempt && previous.label === "restream-hls") {
+        await stopRestream(vlcFallbackUrl ?? undefined);
+      }
+      if (tornDown) return;
       if (autoplay) armStartupTimeout(attempt.label);
 
       console.info("[IPTV][Player] Live playback attempt", {
@@ -1409,7 +1493,7 @@ export const VideoPlayer = ({
         from: activeLiveAttempts[liveAttemptIndex],
         to: activeLiveAttempts[nextIndex],
       });
-      startLiveAttempt(nextIndex);
+      void startLiveAttempt(nextIndex);
     };
 
     const beginPlayback = async () => {
@@ -1444,7 +1528,7 @@ export const VideoPlayer = ({
           "[IPTV][Player] Paste this JSON:",
           JSON.stringify({ ...playbackContext, playbackPlan }, null, 2),
         );
-        startLiveAttempt(0);
+        void startLiveAttempt(0);
         return;
       }
 
@@ -1470,7 +1554,12 @@ export const VideoPlayer = ({
       );
 
       prepareVideo();
-      if (autoplay) armStartupTimeout();
+      // The remux pipe is an ffmpeg spawn: measured against a real episode it
+      // emits NOTHING for ~8s (connect, seek, cut the first fragment) and only
+      // reaches a playable buffer around 10-12s. The 12s byte-path budget kills
+      // it right at that edge, which looks exactly like "shows a frame, then
+      // stops". Give it the same allowance the other ffmpeg path already gets.
+      if (autoplay) armStartupTimeout(playbackMode === "remux" ? "restream-hls" : undefined);
 
       if (playbackMode === "hls") {
         const hls = new Hls();
@@ -1555,6 +1644,27 @@ export const VideoPlayer = ({
         return;
       }
 
+      if (playbackMode === "remux") {
+        // A container the engine cannot open: the relay stream-copies it into
+        // fragmented MP4 and we feed that to MediaSource. Not <video src> —
+        // a piped fMP4 reports no duration, which would kill the scrubber,
+        // credits detection and continue-watching.
+        remuxRef.current?.destroy();
+        remuxRef.current = attachRemuxSource(video, {
+          buildUrl: (startSec) => buildRemuxUrl(playbackUrl, startSec),
+          // Start at the resume point so we never fetch from 0 and seek.
+          startSec: hasAppliedResumeRef.current ? 0 : Math.max(0, resumeFromRef.current),
+          onError: (message) => failPlayback("remux-error", { userMessage: message }),
+          onDuration: (durationSec) => setDuration(durationSec),
+        });
+        // The resume is served by the remuxer's own start offset.
+        hasAppliedResumeRef.current = true;
+        switchingSourceRef.current = false;
+        playCurrent();
+        if (!autoplay) setLoading(false);
+        return;
+      }
+
       video.src = toRelayUrl(playbackUrl);
       switchingSourceRef.current = false;
       playCurrent();
@@ -1602,6 +1712,15 @@ export const VideoPlayer = ({
     video.addEventListener("ratechange", onRateChange);
 
     return () => {
+      tornDown = true;
+      // Release the provider connection this player was holding. Destroying
+      // hls.js only closes OUR end of the loopback hop — the relay's ffmpeg
+      // keeps pulling the provider until its 120s idle reaper notices, so
+      // closing the player or switching to a movie left the account paying for
+      // a stream nobody was watching, and the next open was refused.
+      if (item.section === "live" && activeLiveAttempts.some((a) => a.label === "restream-hls")) {
+        void stopRestream(vlcFallbackUrl ?? toXtreamTsUrl(item.streamUrl) ?? undefined);
+      }
       clearStartupTimer();
       video.removeEventListener("loadedmetadata", onLoadedMetadata);
       video.removeEventListener("loadeddata", onLoadedData);
@@ -1621,6 +1740,10 @@ export const VideoPlayer = ({
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
+      }
+      if (remuxRef.current) {
+        remuxRef.current.destroy();
+        remuxRef.current = null;
       }
       destroyMpegTsPlayer();
       if (analyserRef.current) {
@@ -1677,6 +1800,43 @@ export const VideoPlayer = ({
     let nudged = false;
     let timer: number | null = null;
 
+    /**
+     * Everything needed to tell the candidate causes apart, in one line.
+     *
+     * The two warnings below used to carry no state at all, which made a black
+     * screen unactionable: starved video range, a decoder holding samples it
+     * will not present, and an unattached compositing layer all look identical
+     * from the outside. They separate cleanly on these fields — see the
+     * `diagnosis` note below.
+     */
+    const frameState = () => {
+      const buffered: [number, number][] = [];
+      for (let i = 0; i < video.buffered.length; i += 1) {
+        buffered.push([video.buffered.start(i), video.buffered.end(i)]);
+      }
+      const t = video.currentTime;
+      const ahead = buffered.find(([s, e]) => t >= s && t <= e);
+      return {
+        videoWidth: video.videoWidth,
+        videoHeight: video.videoHeight,
+        readyState: video.readyState,
+        networkState: video.networkState,
+        currentTime: Number(t.toFixed(3)),
+        paused: video.paused,
+        buffered,
+        // Whether the element HAS the data it is failing to show.
+        currentTimeIsBuffered: Boolean(ahead),
+        bufferedAheadSec: ahead ? Number((ahead[1] - t).toFixed(3)) : 0,
+        diagnosis: !video.videoWidth
+          ? "no video track (audio-only source, or the track never opened)"
+          : ahead
+            ? "samples present but no frame presented — decoder or compositing layer"
+            : buffered.length > 0 && buffered[0][0] > t
+              ? "playhead is BEHIND the buffered range — audio-only head or bad start position"
+              : "video range starved — bytes have not arrived",
+      };
+    };
+
     const arm = () => {
       if (cancelled) return;
       let gotFrame = false;
@@ -1693,7 +1853,7 @@ export const VideoPlayer = ({
         }
         if (!nudged) {
           nudged = true;
-          console.warn("[IPTV][Player] playing but no video frames — nudging decoder");
+          console.warn("[IPTV][Player] playing but no video frames — nudging decoder", frameState());
           try {
             video.currentTime = video.currentTime + 0.01;
           } catch {
@@ -1704,11 +1864,25 @@ export const VideoPlayer = ({
         }
         if (autoRecoverRef.current.count < 2) {
           autoRecoverRef.current.count += 1;
-          console.warn("[IPTV][Player] still no video frames — auto-reloading source");
+          console.warn("[IPTV][Player] still no video frames — auto-reloading source", frameState());
           setRetryNonce((nonce) => nonce + 1);
         } else {
-          const message = playbackErrorMessage(10);
+          const state = frameState();
+          const message = playbackErrorMessage(10, state.diagnosis);
           setLocalError(message);
+          setLocalErrorDetail(
+            formatPlaybackReport({
+              _instruction: "Copy the JSON block below and paste it in your support message",
+              reason: "no-video-frames",
+              timestamp: new Date().toISOString(),
+              itemId: item.id,
+              title: item.title,
+              section: item.section,
+              streamUrl: item.streamUrl,
+              currentSrc: video.currentSrc,
+              ...state,
+            }),
+          );
           onErrorRef.current(message);
         }
       }, 3000);
@@ -1751,6 +1925,10 @@ export const VideoPlayer = ({
       const video = videoRef.current;
       if (!video) return;
       const target = Math.max(0, Number.isFinite(video.duration) ? Math.min(seconds, video.duration) : seconds);
+      // A remuxed source has no byte-range seeking of its own: inside the
+      // buffered window this is free, and outside it respawns ffmpeg at the
+      // target — one provider connection per gesture, no more.
+      remuxRef.current?.seek(target);
       video.currentTime = target;
       setCurrentTime(target);
     },
@@ -1768,6 +1946,39 @@ export const VideoPlayer = ({
       seekTo((video.currentTime || 0) + delta);
     },
     [isCasting, castSeekTo, seekTo],
+  );
+
+  /**
+   * Collapse a held arrow key into ONE seek.
+   *
+   * Every keydown used to call skipBy directly, so the OS auto-repeat (and a TV
+   * remote's D-pad repeat) fired a seek per tick — a scrub storm upstream, which
+   * is what trips the provider's rate limiter. Deltas accumulate and commit once
+   * the key comes up; because skipBy resolves against the live currentTime at
+   * commit time, summing them first is equivalent to applying each in turn.
+   */
+  const stagedSkipRef = useRef(0);
+  const stagedSkipTimerRef = useRef<number | null>(null);
+
+  const commitStagedSkip = useCallback(() => {
+    if (stagedSkipTimerRef.current != null) {
+      window.clearTimeout(stagedSkipTimerRef.current);
+      stagedSkipTimerRef.current = null;
+    }
+    const delta = stagedSkipRef.current;
+    stagedSkipRef.current = 0;
+    if (delta !== 0) skipBy(delta);
+  }, [skipBy]);
+
+  const stageSkip = useCallback(
+    (delta: number) => {
+      stagedSkipRef.current += delta;
+      if (stagedSkipTimerRef.current != null) window.clearTimeout(stagedSkipTimerRef.current);
+      // Safety net: TV browsers drop keyup often enough that waiting only for it
+      // would strand the seek forever.
+      stagedSkipTimerRef.current = window.setTimeout(commitStagedSkip, 400);
+    },
+    [commitStagedSkip],
   );
 
   const toggleMute = useCallback(() => {
@@ -1884,22 +2095,22 @@ export const VideoPlayer = ({
           break;
         case "arrowleft":
           event.preventDefault();
-          skipBy(event.shiftKey ? -30 : -5);
+          stageSkip(event.shiftKey ? -30 : -5);
           bumpControls();
           break;
         case "arrowright":
           event.preventDefault();
-          skipBy(event.shiftKey ? 30 : 5);
+          stageSkip(event.shiftKey ? 30 : 5);
           bumpControls();
           break;
         case "j":
           event.preventDefault();
-          skipBy(-10);
+          stageSkip(-10);
           bumpControls();
           break;
         case "l":
           event.preventDefault();
-          skipBy(10);
+          stageSkip(10);
           bumpControls();
           break;
         case "arrowup":
@@ -1952,10 +2163,23 @@ export const VideoPlayer = ({
           break;
       }
     };
+    // Commit the accumulated skip when the key is released — one seek per
+    // gesture, however long it was held.
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (["arrowleft", "arrowright", "j", "l"].includes(event.key.toLowerCase())) {
+        commitStagedSkip();
+      }
+    };
     document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
+    document.addEventListener("keyup", onKeyUp);
+    return () => {
+      document.removeEventListener("keydown", handler);
+      document.removeEventListener("keyup", onKeyUp);
+    };
   }, [
     bumpControls,
+    commitStagedSkip,
+    stageSkip,
     cssFullscreen,
     handleOverlayVolume,
     isFullscreen,
@@ -2118,6 +2342,7 @@ export const VideoPlayer = ({
             title={title}
             loading={displayLoading}
             error={localError}
+            errorDetail={localErrorDetail}
             isPlaying={displayPlaying}
             isLive={isLive}
             isFullscreen={isFullscreen || cssFullscreen}

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  EXTENSION_MIME,
   LOCAL_PLAYLIST_ID,
   buildLocalVideoItem,
   fileExtension,
@@ -138,5 +139,20 @@ test("buildLocalVideoItem", async (t) => {
   await t.test("omits format when the type cannot be guessed", () => {
     const odd = buildLocalVideoItem({ name: "clip.qqq", size: 10, type: "", lastModified: 1 }, "blob:x");
     assert.equal("format" in odd.metadata, false);
+  });
+});
+
+test("EXTENSION_MIME covers the containers a provider actually serves", async (t) => {
+  await t.test("maps the two that matter for the desktop player", () => {
+    // .mkv is the one WKWebView cannot open despite supporting its contents;
+    // .mp4 is the control that proves the map is not just rejecting everything.
+    assert.equal(EXTENSION_MIME.mkv, "video/x-matroska");
+    assert.equal(EXTENSION_MIME.mp4, "video/mp4");
+  });
+
+  await t.test("every entry is a video MIME type", () => {
+    for (const [ext, mime] of Object.entries(EXTENSION_MIME)) {
+      assert.match(mime, /^video\//, `${ext} -> ${mime}`);
+    }
   });
 });
