@@ -92,6 +92,24 @@ interface Env {
   ASSETS: { fetch: (request: Request) => Promise<Response> };
 }
 
+/**
+ * The paths the SPA actually owns — see main.tsx (BrowserRouter) and
+ * utils/watchUrl.ts. Everything else the asset store does not have is a real
+ * 404.
+ *
+ * This used to be `not_found_handling: "single-page-application"`, which
+ * answered *every* unmatched path with index.html and a 200. Scanners read that
+ * as "this file exists": ctv.1guy.dev was serving 200s for /common/.env and
+ * friends, and search engines saw a pile of soft 404s. Wrangler is now set to
+ * `"none"` and the fallback below is the whole of it.
+ */
+const isAppRoute = (pathname: string): boolean => {
+  if (pathname === "/" || pathname === "/debug-log") return true;
+  // /watch/<playlistName>/<shareId>, both percent-encoded single segments.
+  const segments = pathname.split("/").filter(Boolean);
+  return segments.length === 3 && segments[0] === "watch";
+};
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -122,6 +140,12 @@ export default {
     // routes to the local helper on 127.0.0.1:11471 via relayDiscovery.ts.
     if (pathname.startsWith("/api/")) return fail(404, "Not found");
 
-    return env.ASSETS.fetch(request);
+    const response = await env.ASSETS.fetch(request);
+    if (response.status === 404 && isAppRoute(pathname)) {
+      // Client-side route: boot the app and let React Router take it from here.
+      const index = await env.ASSETS.fetch(new Request(new URL("/", url), request));
+      return new Response(index.body, { status: 200, headers: index.headers });
+    }
+    return response;
   },
 };

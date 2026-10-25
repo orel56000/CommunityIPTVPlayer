@@ -7,8 +7,11 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    // React Router owns client-side routing; unmatched paths boot index.html.
-    "not_found_handling": "single-page-application",
+    // "none", not "single-page-application": the blanket SPA fallback answered
+    // every bogus URL with index.html and a 200, so scanner probes like
+    // /common/.env came back as "found" and crawlers saw soft 404s. The Worker
+    // boots index.html for the real client-side routes and 404s the rest.
+    "not_found_handling": "none",
     // The Worker must see every request so it can force HTTPS; asset serving
     // still happens via the ASSETS binding.
     "run_worker_first": ["/*"]
