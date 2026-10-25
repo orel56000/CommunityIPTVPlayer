@@ -28,3 +28,8 @@ yarn-error.log*
 
 # Cloudflare Wrangler local state
 .wrangler/
+
+# Captured provider traffic — contains account identifiers
+tools/xtream-capture/captures/
+# Third-party apps pulled off the test TV for capture runs — not ours to ship
+tools/xtream-capture/apk/
