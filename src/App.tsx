@@ -37,6 +37,7 @@ import { UpdateBanner } from "./components/shared/UpdateBanner";
 import { checkForUpdate, type UpdateInfo } from "./utils/appUpdate";
 import { getRelayBase } from "./utils/secureUrl";
 import { openDebugLogWindow, setDebugModeEnabled } from "./utils/debugLog";
+import { isNativeRuntime } from "./utils/relayDiscovery";
 import { SearchOverlay, type SearchOpenFocus } from "./components/layout/SearchOverlay";
 import { PlaylistImportModal } from "./components/playlist/PlaylistImportModal";
 import { VideoPlayer } from "./components/player/VideoPlayer";
@@ -306,7 +307,7 @@ const App = () => {
 
   useEffect(() => {
     setDebugModeEnabled(state.settings.debugMode);
-    if (state.settings.debugMode) void openDebugLogWindow();
+    if (state.settings.debugMode && isNativeRuntime()) void openDebugLogWindow();
   }, [state.settings.debugMode]);
 
   useEffect(() => {

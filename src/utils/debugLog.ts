@@ -9,13 +9,18 @@
  */
 
 import { redactUrl } from "./redactUrl";
+import { isNativeRuntime } from "./relayDiscovery";
 import { getRelayBase } from "./secureUrl";
 
 let debugModeEnabled = false;
 let fetchWrapped = false;
 
 export const setDebugModeEnabled = (enabled: boolean): void => {
-  debugModeEnabled = enabled;
+  // Native-only, enforced here rather than left to callers. In a plain browser
+  // tab there is no relay listening on the origin, so every log POST just 404s
+  // against the deployed site — which is exactly what happened on ctv.1guy.dev
+  // (~780 dead POSTs a day) while `debugMode` still defaulted to true.
+  debugModeEnabled = enabled && isNativeRuntime();
   installFetchLogging();
 };
 

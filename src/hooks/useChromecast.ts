@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PlaylistItem } from "../types/models";
+import { isNativeRuntime, servedByLocalRelay } from "../utils/relayDiscovery";
 import { getRelayBase } from "../utils/secureUrl";
 import { toXtreamTsUrl } from "../utils/xtreamStreamUrl";
 
@@ -251,9 +252,31 @@ export const useChromecast = (
       await learnLanOrigin();
     };
 
-    void attempt(20);
+    // Only probe where a relay can actually answer: the native app, the window
+    // the local helper serves itself, or a browser where discovery has already
+    // pointed us at 127.0.0.1. On the plain deployed site none of those hold and
+    // getRelayBase() is "", so every attempt resolved against the site's own
+    // origin — 21 guaranteed 404s for /api/cast/status on each page load.
+    const hasRelayTarget = (): boolean =>
+      isNativeRuntime() || servedByLocalRelay() || getRelayBase() !== "";
+
+    // Discovery is async, so the base can arrive after mount; re-run once per
+    // distinct base rather than stacking a second retry chain on top of a live one.
+    let startedFor: string | null = null;
+    const start = (): void => {
+      if (cancelled || !hasRelayTarget()) return;
+      const base = getRelayBase();
+      if (startedFor === base) return;
+      startedFor = base;
+      if (timer) window.clearTimeout(timer);
+      void attempt(20);
+    };
+
+    start();
+    window.addEventListener("ctv:backend-change", start);
     return () => {
       cancelled = true;
+      window.removeEventListener("ctv:backend-change", start);
       if (timer) window.clearTimeout(timer);
     };
   }, []);
